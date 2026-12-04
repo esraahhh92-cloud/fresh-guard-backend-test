@@ -77,7 +77,7 @@ function checkAlert(inspection, inspectionId, batchId) {
 
     const messages = [];
 
-    // قرار تصميم: كل فحص تالف يحتاج مراجعة (اسألي عبدالرحمن لو عايزين غير كده)
+    //( قرار تصميم: كل فحص تالف يحتاج مراجعة)
     if (
         inspection.needs_review === true ||
         inspection.confidence < confidenceThreshold ||
