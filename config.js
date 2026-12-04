@@ -32,8 +32,6 @@ module.exports = {
         "image/webp": ".webp"
     },
 
-    // TODO: اسألي عبدالرحمن عن القيم المتفق عليها مع فريق الموديل
-    // وغيّريها هنا (أو من ALLOWED_STATUSES في ملف .env)
     GOOD,
     DEFECTIVE,
     ALLOWED_STATUSES: readList("ALLOWED_STATUSES", [GOOD, DEFECTIVE]),
@@ -41,7 +39,6 @@ module.exports = {
     MAX_BATCH_SIZE: 500,
     MAX_TEXT_LENGTH: 100,
 
-    // TODO: طابقي الأسماء دي مع أسماء الأحداث في الباكيند المشترك
     EVENTS: {
         INSPECTION_CREATED: "inspection.created",
         ALERT_CREATED: "alert.created",
