@@ -1,25 +1,23 @@
+const { HttpError } = require("../utils/httpError");
+const { getCommonBatchAndLine, hasValue } = require("../utils/batchRules");
+const {
+    ALLOWED_STATUSES,
+    MAX_BATCH_SIZE,
+    MAX_TEXT_LENGTH
+} = require("../config");
 
-const DEFAULT_ALLOWED_PRODUCTS = new Set([
-    "apple",
-    "banana",
-    "grape",
-    "orange",
-    "peach",
-    "pepper",
-    "tomato"
-]);
+const REQUIRED_MESSAGE = "Missing or invalid required fields";
+const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
-function getAllowedProducts() {
-    const configuredProducts = process.env.ALLOWED_PRODUCTS;
+// مسار داخلي من الخادم أو رابط http(s)
+const IMAGE_URL_PATTERN = /^(\/uploads\/[\w.-]+|https?:\/\/\S+)$/;
 
-    return configuredProducts
-        ? new Set(
-            configuredProducts
-                .split(",")
-                .map(product => product.trim().toLowerCase())
-                .filter(Boolean)
-        )
-        : DEFAULT_ALLOWED_PRODUCTS;
+function isOptionalString(value) {
+    return value === undefined || value === null || typeof value === "string";
+}
+
+function isPositiveInteger(value) {
+    return Number.isInteger(value) && value > 0;
 }
 
 function getInspectionValidationError(data) {
@@ -32,8 +30,7 @@ function getInspectionValidationError(data) {
         model_version,
         image_url,
         batch_id,
-        created_at,
-        line_id
+        line
     } = data || {};
 
     if (
@@ -44,15 +41,15 @@ function getInspectionValidationError(data) {
         confidence === undefined ||
         confidence === null
     ) {
-        return "Missing or invalid required fields";
+        return REQUIRED_MESSAGE;
     }
 
-    if (!["good", "defective"].includes(status)) {
-        return "status must be good or defective";
+    if (product.length > MAX_TEXT_LENGTH) {
+        return `product must be at most ${MAX_TEXT_LENGTH} characters`;
     }
 
-    if (!getAllowedProducts().has(product.trim().toLowerCase())) {
-        return "Unknown product type";
+    if (!ALLOWED_STATUSES.includes(status)) {
+        return `status must be one of: ${ALLOWED_STATUSES.join(", ")}`;
     }
 
     if (
@@ -66,58 +63,50 @@ function getInspectionValidationError(data) {
 
     if (
         needs_review !== undefined &&
+        needs_review !== null &&
         typeof needs_review !== "boolean"
     ) {
         return "needs_review must be true or false";
     }
 
-    if (
-        size_category !== undefined &&
-        typeof size_category !== "string"
-    ) {
+    if (!isOptionalString(size_category)) {
         return "size_category must be a string";
     }
 
-    if (
-        model_version !== undefined &&
-        typeof model_version !== "string"
-    ) {
+    if (!isOptionalString(model_version)) {
         return "model_version must be a string";
     }
 
     if (
-        image_url !== undefined &&
-        typeof image_url !== "string"
+        (size_category && size_category.length > MAX_TEXT_LENGTH) ||
+        (model_version && model_version.length > MAX_TEXT_LENGTH)
     ) {
+        return `size_category and model_version must be at most ${MAX_TEXT_LENGTH} characters`;
+    }
+
+    if (!isOptionalString(image_url)) {
         return "image_url must be a string";
+    }
+
+    if (image_url && !IMAGE_URL_PATTERN.test(image_url)) {
+        return "image_url must be an /uploads/ path or an http(s) URL";
+    }
+
+    if (!isOptionalString(line)) {
+        return "line must be a string";
+    }
+
+    if (line && line.trim().length > 50) {
+        return "line must be at most 50 characters";
     }
 
     if (
         batch_id !== undefined &&
         batch_id !== null &&
         batch_id !== "" &&
-        (!Number.isInteger(batch_id) || batch_id <= 0)
+        !isPositiveInteger(batch_id)
     ) {
         return "batch_id must be a positive integer";
-    }
-
-    if (
-        line_id !== undefined &&
-        line_id !== null &&
-        (!Number.isInteger(line_id) || line_id <= 0)
-    ) {
-        return "line_id must be a positive integer";
-    }
-
-    if (
-        created_at !== undefined &&
-        (
-            typeof created_at !== "string" ||
-            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(created_at) ||
-            !Number.isFinite(Date.parse(created_at))
-        )
-    ) {
-        return "created_at must be a valid ISO 8601 timestamp";
     }
 
     return null;
@@ -127,7 +116,7 @@ function validateInspection(req, res, next) {
     const message = getInspectionValidationError(req.body);
 
     if (message) {
-        return res.status(400).json({ message });
+        return next(new HttpError(400, message));
     }
 
     next();
@@ -137,29 +126,74 @@ function validateBatch(req, res, next) {
     const inspections = req.body && req.body.inspections;
 
     if (!Array.isArray(inspections) || inspections.length === 0) {
-        return res.status(400).json({
-            message: "inspections must be a non-empty array"
-        });
+        return next(new HttpError(400, "inspections must be a non-empty array"));
     }
 
-    for (const [index, item] of inspections.entries()) {
+    if (inspections.length > MAX_BATCH_SIZE) {
+        return next(new HttpError(
+            400,
+            `inspections cannot contain more than ${MAX_BATCH_SIZE} items`
+        ));
+    }
+
+    for (let index = 0; index < inspections.length; index += 1) {
+        const item = inspections[index];
+
         if (!item || typeof item !== "object" || Array.isArray(item)) {
-            return res.status(400).json({
-                message: `Inspection ${index + 1}: Invalid inspection data`
-            });
+            return next(new HttpError(
+                400,
+                `Invalid inspection data at index ${index}`
+            ));
         }
 
         const message = getInspectionValidationError(item);
 
         if (message) {
-            return res.status(400).json({
-                message: `Inspection ${index + 1}: ${
-                    message === "Missing or invalid required fields"
-                        ? "Invalid inspection data"
-                        : message
-                }`
-            });
+            return next(new HttpError(
+                400,
+                message === REQUIRED_MESSAGE
+                    ? `Invalid inspection data at index ${index}`
+                    : `Inspection ${index}: ${message}`
+            ));
         }
+    }
+
+    // نفس القاعدة بتتفحص تاني داخل الكنترولر (دفاع مزدوج)
+    try {
+        getCommonBatchAndLine(inspections);
+    } catch (error) {
+        return next(error);
+    }
+
+    next();
+}
+
+function validateOpenBatch(req, res, next) {
+    const line = req.body && req.body.line;
+
+    if (
+        line !== undefined &&
+        line !== null &&
+        (typeof line !== "string" || line.trim().length > 50)
+    ) {
+        return next(new HttpError(
+            400,
+            "line must be a string of at most 50 characters"
+        ));
+    }
+
+    next();
+}
+
+function validateVideoImport(req, res, next) {
+    if (!JOB_ID_PATTERN.test(req.params.id)) {
+        return next(new HttpError(400, "Invalid video job ID"));
+    }
+
+    const batchId = req.body && req.body.batch_id;
+
+    if (hasValue(batchId) && !isPositiveInteger(batchId)) {
+        return next(new HttpError(400, "batch_id must be a positive integer"));
     }
 
     next();
@@ -168,5 +202,7 @@ function validateBatch(req, res, next) {
 module.exports = {
     validateInspection,
     validateBatch,
+    validateOpenBatch,
+    validateVideoImport,
     getInspectionValidationError
 };

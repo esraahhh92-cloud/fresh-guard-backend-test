@@ -1,5 +1,5 @@
-
 const db = require("../database/db");
+const { DEFECTIVE } = require("../config");
 
 function readFraction(name, defaultValue) {
     const rawValue = process.env[name];
@@ -27,82 +27,61 @@ function readMinimumInspections() {
     return value;
 }
 
-function hasRecentDefectRateAlert(batchId, lineId) {
-    const query = batchId === undefined || batchId === null
-        ? db.prepare(`
-            SELECT 1
-            FROM alerts a
-            JOIN inspections i ON i.id = a.inspection_id
-            WHERE i.batch_id IS NULL
-              AND i.line_id IS ?
-              AND a.message LIKE '%Defective rate exceeded threshold%'
-              AND a.created_at >= datetime('now', '-10 minutes')
-            LIMIT 1
-        `)
-        : db.prepare(`
-            SELECT 1
-            FROM alerts a
-            JOIN inspections i ON i.id = a.inspection_id
-            WHERE i.batch_id = ?
-              AND i.line_id IS ?
-              AND a.message LIKE '%Defective rate exceeded threshold%'
-              AND a.created_at >= datetime('now', '-10 minutes')
-            LIMIT 1
-        `);
-
-    return batchId === undefined || batchId === null
-        ? Boolean(query.get(lineId ?? null))
-        : Boolean(query.get(batchId, lineId ?? null));
+// تُقرأ في كل استدعاء ليتغير السلوك مع تغيير البيئة (الاختبارات)،
+// وتُستدعى مرة عند تشغيل الخادم لإيقافه فورًا لو القيم غلط.
+// TODO: العتبة 0.8 مؤقتة لحد تأكيد فريق الذكاء الاصطناعي لمعنى درجة الثقة
+function getConfig() {
+    return {
+        confidenceThreshold: readFraction("ALERT_THRESHOLD", 0.8),
+        defectRateThreshold: readFraction("DEFECT_RATE_THRESHOLD", 0.2),
+        minimumInspections: readMinimumInspections()
+    };
 }
 
-function checkAlert(inspection, inspectionId, batchId, lineId) {
-    const confidenceThreshold = readFraction("ALERT_THRESHOLD", 0.8);
-    const defectRateThreshold = readFraction("DEFECT_RATE_THRESHOLD", 0.2);
-    const minimumInspections = readMinimumInspections();
+// يجب استدعاؤها بعد إدخال الفحص داخل نفس المعاملة
+function checkAlert(inspection, inspectionId, batchId) {
+    const {
+        confidenceThreshold,
+        defectRateThreshold,
+        minimumInspections
+    } = getConfig();
 
-    const query = batchId === undefined || batchId === null
-        ? db.prepare(`
-            SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN status = 'defective' THEN 1 ELSE 0 END) AS defective
-            FROM inspections
-            WHERE batch_id IS NULL AND line_id IS ?
-        `)
-        : db.prepare(`
-            SELECT COUNT(*) AS total,
-                   SUM(CASE WHEN status = 'defective' THEN 1 ELSE 0 END) AS defective
-            FROM inspections
-            WHERE batch_id = ? AND line_id IS ?
-        `);
-    const stats = batchId === undefined || batchId === null
-        ? query.get(lineId ?? null)
-        : query.get(batchId, lineId ?? null);
+    // IS تعمل مع NULL ومع الأرقام
+    const stats = db.prepare(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS defective
+        FROM inspections
+        WHERE batch_id IS ?
+    `).get(DEFECTIVE, batchId ?? null);
 
     const currentCount = stats.total;
     const currentDefectiveCount = stats.defective || 0;
     const previousCount = currentCount - 1;
     const previousDefectiveCount =
-        currentDefectiveCount - (inspection.status === "defective" ? 1 : 0);
+        currentDefectiveCount - (inspection.status === DEFECTIVE ? 1 : 0);
     const currentDefectRate = currentCount > 0
         ? currentDefectiveCount / currentCount
         : 0;
     const previousDefectRate = previousCount > 0
         ? previousDefectiveCount / previousCount
         : 0;
-    const defectRateAlertCandidate =
+
+    // تنبيه واحد فقط لحظة تجاوز الحد
+    const defectRateAlert =
         currentCount >= minimumInspections &&
         currentDefectRate > defectRateThreshold &&
         (
             previousCount < minimumInspections ||
             previousDefectRate <= defectRateThreshold
         );
-    const defectRateAlert =
-        defectRateAlertCandidate &&
-        !hasRecentDefectRateAlert(batchId, lineId);
 
     const messages = [];
+
+    // قرار تصميم: كل فحص تالف يحتاج مراجعة (اسألي عبدالرحمن لو عايزين غير كده)
     if (
         inspection.needs_review === true ||
-        inspection.confidence < confidenceThreshold
+        inspection.confidence < confidenceThreshold ||
+        inspection.status === DEFECTIVE
     ) {
         messages.push("Inspection needs review");
     }
@@ -116,21 +95,28 @@ function checkAlert(inspection, inspectionId, batchId, lineId) {
     if (messages.length === 0) {
         return {
             alert: false,
+            created: false,
             message: "No alert needed"
         };
     }
 
+    const message = messages.join("; ");
     const result = db.prepare(`
         INSERT OR IGNORE INTO alerts (inspection_id, message)
         VALUES (?, ?)
-    `).run(inspectionId, messages.join("; "));
+    `).run(inspectionId, message);
 
+    if (result.changes > 0) {
+        return { alert: true, created: true, message };
+    }
+
+    // التنبيه موجود فعلًا، فنقول alert=true بدل ما نضلل
     return {
-        alert: result.changes > 0,
-        message: result.changes > 0
-            ? messages.join("; ")
-            : "Alert already exists"
+        alert: true,
+        created: false,
+        duplicate: true,
+        message: "Alert already exists"
     };
 }
 
-module.exports = { checkAlert };
+module.exports = { checkAlert, getConfig };

@@ -1,6 +1,10 @@
 require("dotenv").config();
 
+const { GOOD, DEFECTIVE } = require("../config");
+
+// ملحوظة: السكريبت بيكتب في القاعدة اللي شغال عليها الخادم (فحوصات ودفعة جديدة)
 const API_URL = process.env.API_URL || "http://localhost:3000/api/ingest";
+const SIM_LINE = process.env.SIM_LINE || undefined;
 const productTypes = ["Tomato", "Orange", "Apple", "Banana", "Grape"];
 const sizeCategories = ["small", "medium", "large"];
 
@@ -36,17 +40,38 @@ function getSimulationConfig() {
 }
 
 async function postJson(path, body) {
-    const response = await fetch(`${API_URL}${path}`, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
-    });
-    const result = await response.json();
+    let response;
+
+    try {
+        response = await fetch(`${API_URL}${path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(10000)
+        });
+    } catch (error) {
+        const code = error.cause && error.cause.code;
+
+        throw new Error(
+            code === "ECONNREFUSED"
+                ? `Cannot reach the server at ${API_URL}. Is it running?`
+                : `${error.message}${code ? ` (${code})` : ""}`
+        );
+    }
+
+    const text = await response.text();
+    let result = {};
+
+    try {
+        result = text ? JSON.parse(text) : {};
+    } catch {
+        // الرد مش JSON (مثلًا صفحة خطأ من وسيط)
+    }
 
     if (!response.ok) {
-        throw new Error(result.message || `Request failed with status ${response.status}`);
+        throw new Error(
+            result.message || `Request failed with status ${response.status}`
+        );
     }
 
     return result;
@@ -54,7 +79,7 @@ async function postJson(path, body) {
 
 async function simulateCV() {
     const { minimumInspections, defectCount } = getSimulationConfig();
-    const batch = await postJson("/batches/open", {});
+    const batch = await postJson("/batches/open", SIM_LINE ? { line: SIM_LINE } : {});
 
     console.log(
         `Simulating ${minimumInspections} inspections in batch ${batch.batchId} ` +
@@ -66,25 +91,30 @@ async function simulateCV() {
             const defective = index >= minimumInspections - defectCount;
             const inspection = {
                 product: productTypes[index % productTypes.length],
-                status: defective ? "defective" : "good",
+                status: defective ? DEFECTIVE : GOOD,
                 confidence: defective ? 0.65 : 0.95,
                 size_category: sizeCategories[index % sizeCategories.length],
                 needs_review: defective,
                 model_version: "freshguard-cv-v1",
                 batch_id: batch.batchId
             };
+
+            if (SIM_LINE) {
+                inspection.line = SIM_LINE;
+            }
+
             const result = await postJson("/inspection-json", inspection);
-            const alertText = result.alert
-                ? ` - ALERT: ${result.alertMessage}`
-                : "";
 
             console.log(
                 `${index + 1}/${minimumInspections}: ${inspection.product} ` +
-                `(${inspection.status})${alertText}`
+                `(${inspection.status})${result.alert ? " - ALERT" : ""}`
             );
         }
     } finally {
-        await postJson(`/batches/${batch.batchId}/close`, {});
+        // فشل القفل ما يخفيش الخطأ الأصلي
+        await postJson(`/batches/${batch.batchId}/close`, {}).catch((error) => {
+            console.error("Could not close batch:", error.message);
+        });
     }
 
     console.log("CV simulation finished.");
