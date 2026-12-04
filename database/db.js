@@ -25,7 +25,7 @@ db.exec(`
     )
 `);
 
-// TODO: طابقي اسم عمود الخط مع المخطط المشترك (اسألي نور الدين)
+// TODO: طابقي اسم عمود الخط مع المخطط المشترك 
 addColumnIfMissing("inspection_batches", "line", "TEXT");
 
 db.exec(`
